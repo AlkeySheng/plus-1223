@@ -84,6 +84,7 @@ input,code{background:#edeefb;display:block;width:100%;border-radius:12px;paddin
 input{user-select:text;-webkit-user-select:text}dialog .primary{margin-top:14px}
 @media(max-height:730px){footer{margin-top:14px}.greeting{height:65px}section{padding-bottom:16px}}
 @media(prefers-reduced-motion:reduce){*,*:before,*:after{animation:none!important;transition:none!important}}
+dialog{max-height:90svh;overflow:auto}dialog input{font-size:16px}dialog .meta{display:block;color:#66678d;font:14px/1.55 -apple-system,sans-serif;margin:10px 0;overflow-wrap:anywhere}dialog .warning{color:#9a3927}dialog .toggle{display:block;margin:0 auto;padding:9px;color:#4542ad;font-size:15px;min-height:42px}dialog .plain{padding-top:12px}dialog .primary[disabled]{opacity:.6}
 </style></head>
 <body>
 <svg width="0" height="0" style="position:absolute" aria-hidden="true">
@@ -141,10 +142,18 @@ const $=id=>document.getElementById(id);
 const [girl,hand,panel,face,front,back,closeGift,box,note,content,edit]=['girl','hand','panel','face','front','back','closeGift','box','note','content','edit'].map($);
 const reduced=matchMedia('(prefers-reduced-motion: reduce)');
 const maker=!embedded&&(location.hash==='#make'||(location.protocol==='file:'&&!location.hash));
-let payload=location.hash.startsWith('#g=')?location.hash.slice(3):embedded;
+function extract(raw){
+ let s=String(raw).trim();
+ for(let n=0;n<2&&s.includes('%');n++){
+   try{s=decodeURIComponent(s)}catch{break}
+ }
+ const match=s.match(/#g=([\s\S]*)$/i);
+ return match?match[1].replace(/[\s\u200b\u200c\u200d\ufeff]/g,'').replace(/={1,2}$/,''):''
+}
+let payload=extract(location.hash)||embedded;
 const cards=[...back.children];
 let gifts=null,seen=[false,false];
-const key=payload?'bx-card-'+payload.slice(-20):'bx-demo';
+let key=payload?'bx-card-'+payload.slice(-20):'bx-demo';
 if(payload)try{const s=JSON.parse(localStorage.getItem(key));if(Array.isArray(s)&&s.length===2)seen=s}catch{}
 for(let i=0;i<18;i++){
  const o=document.createElementNS('http://www.w3.org/2000/svg','ellipse');
@@ -205,10 +214,10 @@ function show(t,n){
  if(!box.open)box.showModal()
 }
 $('cancel').onclick=()=>box.close();
-box.onclose=()=>{content.replaceChildren();if(location.hash==='#make')history.replaceState(null,'',location.pathname+location.search)};
+box.onclose=()=>{content.replaceChildren();if(location.hash==='#make'||location.hash==='#check')history.replaceState(null,'',location.pathname+location.search)};
 function add(tag,t=''){let b=document.createElement(tag);b.textContent=t;content.append(b);return b}
 function action(t,fn,style='primary'){const b=add('button',t);b.className=style;b.onclick=fn;return b}
-function field(t,secret=false){let el=add('input');el.placeholder=t;el.setAttribute('aria-label',t);el.autocomplete='off';el.spellcheck=false;el.autocapitalize='none';el.type=secret?'password':'text';return el}
+function field(t,secret=false){let el=add('input');el.placeholder=t;el.setAttribute('aria-label',t);el.autocomplete='off';el.setAttribute('autocorrect','off');el.spellcheck=false;el.autocapitalize='none';el.type=secret?'password':'text';return el}
 function copyable(v,t){
  const c=add('code',v);
  const b=action(t,async()=>{try{await navigator.clipboard.writeText(v);b.textContent='已复制'}catch{getSelection().selectAllChildren(c);b.textContent='请长按上方内容复制'}})
@@ -216,7 +225,7 @@ function copyable(v,t){
 function reveal(i){
  if(payload&&!gifts)return unlock(i);
  show(cards[i].querySelector('b').textContent,i?'请按礼品卡随附说明兑换 ChatGPT Plus。':'在 App Store 兑换后，打开 ChatGPT App 订阅 Plus。');
- if(!gifts){add('code','预览版 · 尚未填写兑换码');return}
+ if(!gifts){add('code','当前网址没有携带礼物数据');action('检查碰卡链接',()=>checkLink(i),'plain');return}
  seen[i]=true;status();try{localStorage.setItem(key,JSON.stringify(seen))}catch{}
  let v=gifts[i];copyable(v,'复制兑换信息');
  if(/^https:\/\//i.test(v)){const a=add('a','打开兑换链接');a.className='plain';a.style.display='block';a.href=v;a.rel='noopener noreferrer';a.target='_blank'}
@@ -233,23 +242,99 @@ async function seal(pair,pass){
  const cipher=await crypto.subtle.encrypt({name:'AES-GCM',iv},k,encoder.encode(JSON.stringify(pair)));
  return btoa(String.fromCharCode(...salt,...iv,...new Uint8Array(cipher))).replaceAll('+','-').replaceAll('/','_').replace(/=+$/,'')
 }
+function encode64(bytes){
+ return btoa(String.fromCharCode(...bytes)).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'')
+}
+function decode64(s){
+ if(!s || s.length>20000 || s.length%4===1 || !/^[a-zA-Z0-9_-]+$/.test(s))throw Error('format');
+ const b64=s.replace(/-/g,'+').replace(/_/g,'/');
+ const bytes=Uint8Array.from(atob(b64+'='.repeat((4-b64.length%4)%4)),c=>c.charCodeAt(0));
+ if(bytes.length<53||encode64(bytes)!==s)throw Error('format');
+ return bytes
+}
+function cryptoReady(){return !!(window.isSecureContext&&window.crypto&&window.crypto.subtle)}
 async function unseal(s,pass){
- const bytes=Uint8Array.from(atob(s.replaceAll('-','+').replaceAll('_','/')),c=>c.charCodeAt(0));
- const k=await derive(pass,bytes.slice(0,16));
- const a=JSON.parse(decoder.decode(await crypto.subtle.decrypt({name:'AES-GCM',iv:bytes.slice(16,28)},k,bytes.slice(28))));
- if(!Array.isArray(a)||a.length!==2||a.some(x=>typeof x!=='string'||!x))throw Error();
+ const bytes=decode64(s);
+ let k;
+ try{k=await derive(pass,bytes.slice(0,16))}catch{throw Error('derive')}
+ let plain;
+ try{plain=await crypto.subtle.decrypt({name:'AES-GCM',iv:bytes.slice(16,28),tagLength:128},k,bytes.slice(28))}
+ catch{throw Error('auth')}
+ const a=JSON.parse(decoder.decode(plain));
+ if(!Array.isArray(a)||a.length!==2||a.some(x=>typeof x!=='string'||!x))throw Error('content');
  return a
 }
-function unlock(i){
- show('打开你的礼物','输入送礼人告诉你的口令，就能看到两张卡的兑换信息。');
- const f=field('礼物口令',true);
- const b=action('解锁',async()=>{
- if(!f.value)return f.focus();
- b.disabled=true;b.textContent='正在解锁…';
- try{const a=await unseal(payload,f.value);if(b.isConnected&&box.open){gifts=a;reveal(i)}}
- catch{note.textContent='口令不对或链接不完整，请再试一次。';b.disabled=false;b.textContent='解锁'}
+function meta(t){const e=add('div',t);e.className='meta';return e}
+function revealField(f){
+ const t=action('显示口令',()=>{
+  f.type=f.type==='password'?'text':'password';
+  t.textContent=f.type==='password'?'显示口令':'隐藏口令'
+ },'toggle')
+}
+function checkLink(i=0){
+ show('检查碰卡链接','在 NFC Tools 的「读」里读出标签，复制完整网址粘贴到这里。检查只在本机进行。');
+ const url=field('从标签读到的完整网址');
+ url.type='text';
+ const reference=field('制作时复制的网址（可不填）');
+ const info=meta('');
+ action('检查链接',()=>{
+   const s=extract(url.value),ref=extract(reference.value);
+   if(!s){info.textContent='没有找到 #g= 后的加密内容。请复制完整网址。';return}
+   try{decode64(s)}catch{info.textContent='链接格式异常，加密部分有 '+s.length+' 个字符。请核对标签内的记录，避免从截图识别文字。';return}
+   if(reference.value.trim()&&!ref){info.textContent='原网址缺少加密部分，请重新复制或留空。';return}
+   if(ref&&s!==ref){info.textContent='两份链接的加密内容不同。请先检查原网址能否解锁，再决定是否重写。';return}
+   payload=s;gifts=null;seen=[false,false];key='bx-card-'+s.slice(-20);
+   unlock(i,!!ref)
  });
- f.onkeydown=e=>{if(e.key==='Enter')b.click()};f.focus()
+ if(payload)action('检查当前页面的链接',()=>unlock(i),'plain')
+}
+const cryptoHint='浏览器未提供解密功能。请复制完整的 HTTPS 网址，用 Safari 打开。';
+function unlock(i,matched=false){
+ show('打开你的礼物','请输入制作礼物时设置的口令。');
+ if(!cryptoReady()){note.textContent=cryptoHint;return}
+ try{decode64(payload)}catch{
+  note.textContent='链接格式异常，加密部分有 '+payload.length+' 个字符。可能发生了截断或转码。';
+  action('检查碰卡链接',()=>checkLink(i));return
+ }
+ const f=field('礼物口令',true);
+ const hint=meta('');
+ const update=()=>{
+   const a=f.value;
+   const warnings=[];
+   if(a!==a.trim())warnings.push('首尾含空格');
+   if(/[\u200b-\u200f\ufeff]/.test(a))warnings.push('含不可见字符');
+   if(/[\uff01-\uff5e]/.test(a))warnings.push('含全角字符');
+   if(/[‘’“”–—]/.test(a))warnings.push('含弯引号或长横线');
+   hint.textContent=a?'已输入 '+[...a].length+' 个字符'+(warnings.length?' · '+warnings.join('，'):''):'';
+   hint.classList.toggle('warning',!!warnings.length)
+ };f.oninput=update;
+ revealField(f);
+ const b=action('解锁',async()=>{
+   const pass=f.value;
+   if(!pass)return f.focus();
+   if(pass.trim().length<10){note.textContent='制作时口令至少 10 位。请检查有无漏输，或误填成兑换码。';return}
+   b.disabled=true;f.readOnly=true;b.textContent='正在解锁…';
+   try{
+    const a=await unseal(payload,pass);
+    if(b.isConnected&&box.open){gifts=a;reveal(i)}
+   }catch(err){
+    if(!b.isConnected||!box.open)return;
+    let msg='无法读取礼物数据，请检查标签里的完整网址。';
+    if(err.message==='derive')msg='当前浏览器无法完成密钥派生。请在新版 Safari 中打开完整网址。';
+    if(err.message==='auth'){
+      msg='口令与这段加密数据未能匹配。请点「显示口令」，核对大小写、空格和标点。';
+      try{
+       const sample=['A','B'],probe='local-test-only',out=await unseal(await seal(sample,probe),probe);
+       if(out[0]!=='A')throw Error();
+       if(b.isConnected&&box.open)details.textContent='本机加解密自检通过 · '+(matched?'两条链接的加密内容一致':'加密部分 '+payload.length+' 字符，格式正常，无法排除内容变化。')
+      }catch{msg='浏览器加解密自检失败。请在 Safari 中打开原始 HTTPS 链接重试。'}
+    }
+    if(b.isConnected&&box.open){note.textContent=msg;f.readOnly=false;b.disabled=false;b.textContent='再试一次'}
+   }
+ });
+ const details=meta(matched?'已核对两条链接的加密内容一致':'');
+ action('检查碰卡链接',()=>checkLink(i),'plain');
+ f.onkeydown=e=>{if(e.key==='Enter'&&!e.isComposing)b.click()};f.focus()
 }
 function make(){
  show('制作赠送版','在本机加密两份兑换信息。请把口令单独告诉她，妥善保存原始兑换码。');
@@ -259,12 +344,16 @@ function make(){
  const pass=field('独立口令，至少 10 位',true),confirm=field('再输入一次口令',true);
  async function create(link){
  const values=fields.map(f=>f.value.trim());
+ if(pass.value!==pass.value.trim()){note.textContent='请去掉口令首尾空白，以免解锁时漏输。';return}
  if(values.some(x=>!x||x.length>4000)){note.textContent='请填好两张卡的兑换信息，每项最多 4000 字。';return}
  if(pass.value.trim().length<10||pass.value!==confirm.value){note.textContent='口令至少 10 位，两次输入需一致。请避免姓名、生日等易猜信息。';return}
  if(!crypto.subtle){note.textContent='请在支持 Web Crypto 的 HTTPS 浏览器中打开。';return}
  const buttons=content.querySelectorAll('button');buttons.forEach(b=>b.disabled=true);
  try{
- const s=await seal(values,pass.value);
+ const secret=pass.value;
+ const s=await seal(values,secret);
+ const verify=await unseal(s,secret);
+ if(verify[0]!==values[0]||verify[1]!==values[1])throw Error('roundtrip');
  if(!box.open||!pass.isConnected)return;
  if(link){
  let base;
@@ -276,7 +365,9 @@ function make(){
  const u=base.href;
  const len=encoder.encode(u).length;
  if(len>475){note.textContent='链接为 '+len+' 字节，超出本页为 NTAG215 预留的 475 字节上限。可改用短兑换码或下载网页。';return}
- show('写入 NFC 标签','链接共 '+len+' 字节。请用 NFC Tools 写入一条网址记录，写好后碰卡测试解锁。口令请另行告知。');copyable(u,'复制 NFC 网址')
+ show('写入 NFC 标签','链接共 '+len+' 字节。请用 NFC Tools 写入一条网址记录，写好后碰卡测试解锁。口令请另行告知。');copyable(u,'复制 NFC 网址');
+ meta('已自动验证加解密 · 加密部分 '+s.length+' 字符');
+ action('写卡前试解锁',()=>{payload=s;gifts=null;key='bx-card-'+s.slice(-20);seen=[false,false];unlock(0)},'plain')
  }else{
  const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([template.replace("const embedded=''","const embedded='"+s+"'")],{type:'text/html'}));a.download='For-Bingxue.html';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),60000);box.close()
  }
@@ -286,5 +377,6 @@ function make(){
 }
 edit.hidden=!maker;edit.onclick=make;
 if(location.hash==='#make')make();
+if(location.hash==='#check')checkLink();
 window.addEventListener('hashchange',()=>location.reload());
 </script></body></html>
